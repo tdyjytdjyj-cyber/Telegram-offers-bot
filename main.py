@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import logging
 import os
 import time
@@ -13,7 +15,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton,
     CallbackQuery, BotCommand, FSInputFile,
-    LinkPreviewOptions, BotCommandScopeChat
+    LinkPreviewOptions, BotCommandScopeChat,
+    LabeledPrice, PreCheckoutQuery
 )
 
 # --- НАСТРОЙКИ (всё из Railway Variables) ---
@@ -47,6 +50,20 @@ _processed_offer_messages = set()
 _processed_offer_ids = {}
 
 TARIFFS = {
+    "stars_week": {
+        "title": "⭐ (Stars) - 50 ⭐",
+        "price": "50 ⭐",
+        "amount": 50,
+        "days": 7,
+        "currency": "stars",
+    },
+    "stars_forever": {
+        "title": "⭐ (Stars) - 100 ⭐",
+        "price": "100 ⭐",
+        "amount": 100,
+        "days": 0,
+        "currency": "stars",
+    },
     "rub_week": {
         "title": "💳 (СБП) - 100 ₽",
         "price": "100 ₽",
@@ -184,6 +201,8 @@ def help_menu_kb():
 
 def prices_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⭐ (Stars) - 50 ⭐", callback_data="buy_stars_week")],
+        [InlineKeyboardButton(text="⭐ (Stars) - 100 ⭐", callback_data="buy_stars_forever")],
         [InlineKeyboardButton(text="💳 (СБП) - 100 ₽", callback_data="buy_rub_week")],
         [InlineKeyboardButton(text="💳 (СБП) - 200 ₽", callback_data="buy_rub_forever")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")],
@@ -197,7 +216,10 @@ def confirm_order_kb(tariff_id):
 
 def _prices_text() -> str:
     lines = ["🏷 <b>Тарифы и цены</b>\n"]
-    lines.append("💳 <b>СБП (ЮMoney)</b>")
+    lines.append("⭐ <b>Telegram Stars</b>")
+    lines.append("• ⭐ (Stars) - 50 ⭐ — 7 дней")
+    lines.append("• ⭐ (Stars) - 100 ⭐ — навсегда")
+    lines.append("\n💳 <b>СБП (ЮMoney)</b>")
     lines.append("• 💳 (СБП) - 100 ₽ — 7 дней")
     lines.append("• 💳 (СБП) - 200 ₽ — навсегда")
     lines.append("\n👇 Выберите тариф для покупки:")
@@ -397,6 +419,20 @@ async def confirm_order(callback: CallbackQuery):
     t = TARIFFS[tariff_id]
     user_id = callback.from_user.id
 
+    if t["currency"] == "stars":
+        await bot.send_invoice(
+            chat_id=user_id,
+            title=t["title"],
+            description=f"Доступ: {'навсегда' if t['days'] == 0 else str(t['days']) + ' дней'}",
+            payload=tariff_id,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=t["title"], amount=t["amount"])],
+            start_parameter="create_invoice",
+        )
+        await callback.answer("Счёт в Stars отправлен!", show_alert=False)
+        return
+
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute(
             "INSERT INTO orders (user_id, tariff_id, amount, currency, status, created_at) "
@@ -424,6 +460,43 @@ async def confirm_order(callback: CallbackQuery):
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     await callback.answer()
+
+@dp.pre_checkout_query()
+async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
+    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+
+@dp.message(F.successful_payment)
+async def process_successful_payment(message: Message):
+    payment = message.successful_payment
+    user_id = message.from_user.id
+    tariff_id = payment.invoice_payload
+    if tariff_id not in TARIFFS:
+        logging.error(f"Неизвестный тариф в платеже: {tariff_id}")
+        return
+    t = TARIFFS[tariff_id]
+    if t["currency"] != "stars":
+        return
+
+    now_ts = int(time.time())
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            "INSERT INTO orders (user_id, tariff_id, amount, currency, status, created_at, payment_id) "
+            "VALUES (?, ?, ?, 'XTR', 'paid', ?, ?)",
+            (user_id, tariff_id, t["amount"], now_ts, payment.telegram_payment_charge_id or ""),
+        )
+        await db.commit()
+
+    await grant_access(user_id, t["days"])
+    await save_db()
+
+    days_text = f"{t['days']} дней" if t["days"] > 0 else "навсегда"
+    text = (
+        f"✅ <b>Оплата Stars прошла успешно!</b>\n\n"
+        f"📦 Тариф: <b>{t['title']}</b>\n"
+        f"⏳ Доступ выдан: <b>{days_text}</b>\n\n"
+        f"Спасибо за покупку!"
+    )
+    await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb())
 
 async def yoomoney_webhook(request: web.Request) -> web.Response:
     try:
@@ -670,55 +743,44 @@ async def auto_delete_message(message: Message, delay: int = 3):
             logging.warning(f"[auto_delete] bot.delete_message failed: {e2}")
 
 async def _delete_command_message(message: Message):
-    bcid = getattr(message, "business_connection_id", None)
-
-    # 1) Сначала пробуем удалить через объект Message (как работало раньше)
     try:
         await message.delete()
-        logging.info("[publish] message.delete ok")
         return True
     except Exception as e:
         logging.warning(f"[publish] message.delete failed: {e}")
 
-    # 2) Business-удаление
-    if bcid:
-        try:
-            await bot.delete_business_messages(
-                business_connection_id=bcid,
-                message_ids=[message.message_id]
-            )
-            logging.info("[publish] delete_business_messages ok")
-            return True
-        except Exception as e:
-            logging.warning(f"[publish] delete_business_messages failed: {e}")
-
-    # 3) Обычное удаление
     try:
         await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
-        logging.info("[publish] bot.delete_message ok")
         return True
     except Exception as e:
         logging.warning(f"[publish] bot.delete_message failed: {e}")
 
-    # 4) Fallback — затираем текст (с Business API, если есть bcid)
     try:
+        bcid = getattr(message, "business_connection_id", None)
         if bcid:
-            await bot.edit_message_text(
+            await bot.delete_business_messages(
                 business_connection_id=bcid,
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                text="\u200b"
+                message_ids=[message.message_id]
             )
-        else:
-            await bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                text="\u200b"
-            )
-        logging.info("[publish] edit_message_text ok")
+            return True
+    except Exception as e:
+        logging.warning(f"[publish] delete_business_messages failed: {e}")
+
+    try:
+        await message.edit_text("\u200b", parse_mode="HTML")
         return True
     except Exception as e:
-        logging.warning(f"[publish] edit_message_text failed: {e}")
+        logging.warning(f"[publish] edit_text failed: {e}")
+
+    try:
+        await bot.edit_message_text(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            text="\u200b"
+        )
+        return True
+    except Exception as e:
+        logging.warning(f"[publish] bot.edit_message_text failed: {e}")
 
     return False
 
@@ -781,12 +843,12 @@ async def _publish_offer(message: Message):
     offer_text = (
         f"<b>Пользователь {creator_name} предлагает Вам "
         f"{price_formatted} {currency_formatted} за коллекционный предмет "
-        f"<a href=\"{nft_link}\">{nft_name}</a>.</b>\n\n{timer_str}"
+        f"{nft_name}.</b>\n\n{timer_str}"
     )
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="Отклонить", callback_data=f"decline_{offer_id}"),
-        InlineKeyboardButton(text="Принять", callback_data=f"accept_{offer_id}")
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"decline_{offer_id}"),
+        InlineKeyboardButton(text="✅ Принять", callback_data=f"accept_{offer_id}")
     ]])
 
     sent = await message.answer(
@@ -851,8 +913,8 @@ async def accept_offer(callback: CallbackQuery):
     )
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Инструкция", callback_data=f"instruction_{offer_id}")],
-        [InlineKeyboardButton(text="Передать NFT", url=profile_url)],
+        [InlineKeyboardButton(text="📖 Инструкция", callback_data=f"instruction_{offer_id}")],
+        [InlineKeyboardButton(text="🎁 Отправить подарок", url=profile_url)],
     ])
 
     await callback.message.edit_text(
@@ -870,9 +932,9 @@ async def accept_offer(callback: CallbackQuery):
 @dp.callback_query(F.data.startswith("instruction_"))
 async def instruction_offer(callback: CallbackQuery):
     instructions = (
-        "1. Нажмите на кнопку «Передать NFT».\n"
-        "2. Выберите «три точки» → «Отправить подарок».\n"
-        "3. Отправьте нужный NFT."
+        "1. Нажимайте на кнопку ниже.\n"
+        "2. Выбирайте «три точки» → «Отправить подарок».\n"
+        "3. Выберите нужный NFT и отправьте."
     )
     await callback.answer(instructions, show_alert=True)
 
