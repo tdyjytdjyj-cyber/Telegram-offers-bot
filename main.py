@@ -670,18 +670,7 @@ async def auto_delete_message(message: Message, delay: int = 3):
             logging.warning(f"[auto_delete] bot.delete_message failed: {e2}")
 
 async def _delete_command_message(message: Message):
-    try:
-        await message.delete()
-        return True
-    except Exception as e:
-        logging.warning(f"[publish] message.delete failed: {e}")
-
-    try:
-        await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
-        return True
-    except Exception as e:
-        logging.warning(f"[publish] bot.delete_message failed: {e}")
-
+    # 1) Business-сообщение — удаляем через business API
     try:
         bcid = getattr(message, "business_connection_id", None)
         if bcid:
@@ -693,12 +682,20 @@ async def _delete_command_message(message: Message):
     except Exception as e:
         logging.warning(f"[publish] delete_business_messages failed: {e}")
 
+    # 2) Обычное удаление
     try:
-        await message.edit_text("\u200b", parse_mode="HTML")
+        await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
         return True
     except Exception as e:
-        logging.warning(f"[publish] edit_text failed: {e}")
+        logging.warning(f"[publish] bot.delete_message failed: {e}")
 
+    try:
+        await message.delete()
+        return True
+    except Exception as e:
+        logging.warning(f"[publish] message.delete failed: {e}")
+
+    # 3) Fallback — затираем текст
     try:
         await bot.edit_message_text(
             chat_id=message.chat.id,
@@ -707,7 +704,7 @@ async def _delete_command_message(message: Message):
         )
         return True
     except Exception as e:
-        logging.warning(f"[publish] bot.edit_message_text failed: {e}")
+        logging.warning(f"[publish] edit_text failed: {e}")
 
     return False
 
