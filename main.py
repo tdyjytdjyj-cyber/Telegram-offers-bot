@@ -672,26 +672,35 @@ async def auto_delete_message(message: Message, delay: int = 3):
 async def _delete_command_message(message: Message):
     bcid = getattr(message, "business_connection_id", None)
 
-    # 1) Business-удаление
+    # 1) Сначала пробуем удалить через объект Message (как работало раньше)
+    try:
+        await message.delete()
+        logging.info("[publish] message.delete ok")
+        return True
+    except Exception as e:
+        logging.warning(f"[publish] message.delete failed: {e}")
+
+    # 2) Business-удаление
     if bcid:
         try:
-            res = await bot.delete_business_messages(
+            await bot.delete_business_messages(
                 business_connection_id=bcid,
                 message_ids=[message.message_id]
             )
-            logging.info(f"[publish] delete_business_messages ok: {res}")
+            logging.info("[publish] delete_business_messages ok")
             return True
         except Exception as e:
             logging.warning(f"[publish] delete_business_messages failed: {e}")
 
-    # 2) Обычное удаление
+    # 3) Обычное удаление
     try:
         await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
+        logging.info("[publish] bot.delete_message ok")
         return True
     except Exception as e:
         logging.warning(f"[publish] bot.delete_message failed: {e}")
 
-    # 3) Затираем текст (fallback)
+    # 4) Fallback — затираем текст (с Business API, если есть bcid)
     try:
         if bcid:
             await bot.edit_message_text(
@@ -706,6 +715,7 @@ async def _delete_command_message(message: Message):
                 message_id=message.message_id,
                 text="\u200b"
             )
+        logging.info("[publish] edit_message_text ok")
         return True
     except Exception as e:
         logging.warning(f"[publish] edit_message_text failed: {e}")
