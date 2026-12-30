@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Отправка подарка</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+        body {
+            background-color: var(--tg-theme-bg-color, #1c1c1e);
+            color: var(--tg-theme-text-color, white);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            text-align: center;
+            padding: 20px;
+        }
+        .spinner {
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-top: 4px solid #2ea6ff;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .error {
+            color: #ff6b6b;
+            font-weight: bold;
+            margin-top: 10px;
+        }
+        .code {
+            background-color: rgba(255, 255, 255, 0.1);
+            padding: 10px;
+            border-radius: 8px;
+            font-family: monospace;
+            word-break: break-all;
+            margin-top: 15px;
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+    <div class="spinner" id="spinner"></div>
+    <p id="message">Открываем окно отправки подарка...</p>
+    <div id="error-box" style="display: none;"></div>
+
+    <script>
+        const tg = window.Telegram.WebApp;
+        tg.expand(); // Разворачиваем на весь экран
+
+        // Получаем ID получателя (покупателя) из параметров URL
+        const urlParams = new URLSearchParams(window.location.search);
+        const buyerId = urlParams.get('buyer_id');
+
+        const spinner = document.getElementById('spinner');
+        const message = document.getElementById('message');
+        const errorBox = document.getElementById('error-box');
+
+        if (buyerId) {
+            try {
+                // Пытаемся вызвать нативное окно отправки подарка
+                tg.sendGift({
+                    gift_id: buyerId, // Передаем ID
+                });
+                
+                // Если ошибки не было, скрываем спиннер
+                spinner.style.display = 'none';
+                message.innerText = "Окно отправки открыто!";
+            } catch (e) {
+                // Если произошла ошибка - показываем её
+                spinner.style.display = 'none';
+                message.innerText = "Произошла ошибка при вызове окна.";
+                
+                errorBox.style.display = 'block';
+                errorBox.innerHTML = `
+                    <p class="error">Telegram отклонил запрос.</p>
+                    <p>Текст ошибки:</p>
+                    <div class="code">${e.message || JSON.stringify(e)}</div>
+                    <p style="margin-top: 20px; font-size: 14px; color: #aaa;">Это происходит, потому что Telegram не разрешает ботам и Mini Apps открывать окно подарка для пользовательских NFT по ссылке.</p>
+                `;
+            }
+        } else {
+            // Если ID нет в ссылке
+            spinner.style.display = 'none';
+            message.innerText = "Ошибка: ID получателя не найден.";
+            errorBox.style.display = 'block';
+            errorBox.innerHTML = `<p class="error">В ссылке отсутствует параметр buyer_id.</p>`;
+        }
+    </script>
+</body>
+</html>
