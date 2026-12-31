@@ -745,12 +745,13 @@ async def _publish_offer(message: Message):
         f"from_user={message.from_user.id if message.from_user else None}, "
         f"text={message.text!r}"
     )
+    logging.info(f"[publish] hasattr delete_business_messages: {hasattr(bot, 'delete_business_messages')}")
 
     # ============ ШАГ 1: Пытаемся УДАЛИТЬ команду ============
     deleted = False
 
     # 1.1 — Для business-чатов: delete_business_messages (ПРИОРИТЕТ!)
-    if bcid:
+    if bcid and hasattr(bot, 'delete_business_messages'):
         try:
             await bot.delete_business_messages(
                 business_connection_id=bcid,
@@ -1038,6 +1039,11 @@ async def cleanup_expired_offers():
         await asyncio.sleep(60)
 
 async def main():
+    import aiogram
+    logging.info(f"=== aiogram version: {aiogram.__version__} ===")
+    logging.info(f"=== has delete_business_messages: {hasattr(bot, 'delete_business_messages')} ===")
+    logging.info(f"=== bot class: {bot.__class__} ===")
+
     await init_db()
     asyncio.create_task(cleanup_expired_offers())
     asyncio.create_task(start_webhook_server())
