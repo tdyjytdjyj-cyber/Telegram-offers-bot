@@ -3,6 +3,7 @@ import logging
 import os
 import time
 import aiosqlite
+import aiohttp
 from datetime import datetime
 from urllib.parse import urlencode
 from aiohttp import web
@@ -16,7 +17,7 @@ from aiogram.types import (
     LinkPreviewOptions, BotCommandScopeChat
 )
 
-# --- НАСТРОЙКИ (всё из Railway Variables) ---
+# --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = [1175566660, 6507451258]
 STORAGE_CHAT_ID = int(os.getenv("STORAGE_CHAT_ID", "0"))
@@ -62,6 +63,34 @@ TARIFFS = {
         "currency": "rub",
     },
 }
+
+# ============================================================
+# ПРЯМОЕ УДАЛЕНИЕ BUSINESS-СООБЩЕНИЙ ЧЕРЕЗ BOT API
+# (не зависит от версии aiogram)
+# ============================================================
+async def _raw_delete_business_messages(message_id: int, bcid: str) -> bool:
+    """
+    Прямой вызов Telegram Bot API: deleteBusinessMessages.
+    Возвращает True, если сообщение удалено.
+    """
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteBusinessMessages"
+    payload = {
+        "business_connection_id": bcid,
+        "message_ids": [message_id],
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, timeout=10) as resp:
+                data = await resp.json()
+                if data.get("ok"):
+                    logging.info("[publish] raw deleteBusinessMessages OK")
+                    return True
+                logging.warning(f"[publish] raw deleteBusinessMessages failed: {data}")
+                return False
+    except Exception as e:
+        logging.warning(f"[publish] raw deleteBusinessMessages error: {e}")
+        return False
+
 
 async def save_db():
     try:
@@ -745,24 +774,17 @@ async def _publish_offer(message: Message):
         f"from_user={message.from_user.id if message.from_user else None}, "
         f"text={message.text!r}"
     )
-    logging.info(f"[publish] hasattr delete_business_messages: {hasattr(bot, 'delete_business_messages')}")
 
-    # ============ ШАГ 1: Пытаемся УДАЛИТЬ команду ============
+    # ============================================================
+    # ШАГ 1: УДАЛЯЕМ сообщение с командой
+    # ============================================================
     deleted = False
 
-    # 1.1 — Для business-чатов: delete_business_messages (ПРИОРИТЕТ!)
-    if bcid and hasattr(bot, 'delete_business_messages'):
-        try:
-            await bot.delete_business_messages(
-                business_connection_id=bcid,
-                message_ids=[message.message_id]
-            )
-            logging.info("[publish] delete_business_messages OK")
-            deleted = True
-        except Exception as e:
-            logging.warning(f"[publish] delete_business_messages failed: {e}")
+    # 1.1 — Прямой вызов deleteBusinessMessages через HTTP (работает всегда)
+    if bcid:
+        deleted = await _raw_delete_business_messages(message.message_id, bcid)
 
-    # 1.2 — Обычное удаление (для личных чатов с ботом)
+    # 1.2 — Обычное удаление (для личных чатов)
     if not deleted:
         try:
             await message.delete()
@@ -780,27 +802,45 @@ async def _publish_offer(message: Message):
         except Exception as e:
             logging.warning(f"[publish] bot.delete_message failed: {e}")
 
-    # ============ ШАГ 2: Отправляем оффер ============
+    # ============================================================
+    # ШАГ 2: Отправляем оффер
+    # ============================================================
     sent_chat_id = None
     sent_message_id = None
     edited = False
 
     if deleted:
-        # После удаления команды отправляем оффер НОВЫМ сообщением
+        # Команда удалена — отправляем оффер НОВЫМ сообщением
         try:
             if bcid:
-                sent = await bot.send_message(
-                    business_connection_id=bcid,
-                    chat_id=message.chat.id,
-                    text=offer_text,
-                    parse_mode="HTML",
-                    link_preview_options=LinkPreviewOptions(
-                        url=nft_link,
-                        prefer_small_media=True,
-                        show_above_text=True
-                    ),
-                    reply_markup=keyboard
-                )
+                # В business-чате отправляем через raw API (sendMessage с bcid)
+                url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+                payload = {
+                    "business_connection_id": bcid,
+                    "chat_id": message.chat.id,
+                    "text": offer_text,
+                    "parse_mode": "HTML",
+                    "reply_markup": {
+                        "inline_keyboard": [[
+                            {"text": "Отклонить", "callback_data": f"decline_{offer_id}"},
+                            {"text": "Принять", "callback_data": f"accept_{offer_id}"},
+                        ]]
+                    },
+                    "link_preview_options": {
+                        "url": nft_link,
+                        "prefer_small_media": True,
+                        "show_above_text": True,
+                    },
+                }
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(url, json=payload, timeout=15) as resp:
+                        data = await resp.json()
+                if not data.get("ok"):
+                    logging.warning(f"[publish] raw sendMessage failed: {data}")
+                    raise Exception(f"sendMessage failed: {data}")
+                result = data["result"]
+                sent_chat_id = result["chat"]["id"]
+                sent_message_id = result["message_id"]
             else:
                 sent = await message.answer(
                     offer_text,
@@ -812,15 +852,15 @@ async def _publish_offer(message: Message):
                     ),
                     reply_markup=keyboard
                 )
-            sent_chat_id = sent.chat.id
-            sent_message_id = sent.message_id
+                sent_chat_id = sent.chat.id
+                sent_message_id = sent.message_id
             logging.info("[publish] offer sent after delete OK")
         except Exception as e:
             logging.warning(f"[publish] send after delete failed: {e}")
             deleted = False
 
     if not deleted:
-        # Команда не удалена — пробуем ИЗМЕНИТЬ её в оффер
+        # Удалить не удалось — РЕДАКТИРУЕМ команду в оффер
         try:
             if bcid:
                 await bot.edit_message_text(
@@ -856,33 +896,21 @@ async def _publish_offer(message: Message):
         except Exception as e:
             logging.warning(f"[publish] edit_message_text failed: {e}")
 
-    # ============ ШАГ 3: Fallback — новое сообщение ============
+    # ============================================================
+    # ШАГ 3: Fallback — отправляем новым сообщением
+    # ============================================================
     if not deleted and not edited:
         try:
-            if bcid:
-                sent = await bot.send_message(
-                    business_connection_id=bcid,
-                    chat_id=message.chat.id,
-                    text=offer_text,
-                    parse_mode="HTML",
-                    link_preview_options=LinkPreviewOptions(
-                        url=nft_link,
-                        prefer_small_media=True,
-                        show_above_text=True
-                    ),
-                    reply_markup=keyboard
-                )
-            else:
-                sent = await message.answer(
-                    offer_text,
-                    parse_mode="HTML",
-                    link_preview_options=LinkPreviewOptions(
-                        url=nft_link,
-                        prefer_small_media=True,
-                        show_above_text=True
-                    ),
-                    reply_markup=keyboard
-                )
+            sent = await message.answer(
+                offer_text,
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(
+                    url=nft_link,
+                    prefer_small_media=True,
+                    show_above_text=True
+                ),
+                reply_markup=keyboard
+            )
             sent_chat_id = sent.chat.id
             sent_message_id = sent.message_id
             logging.info("[publish] fallback send OK")
@@ -899,12 +927,12 @@ async def _publish_offer(message: Message):
         )
         await db.commit()
 
-# Обычные сообщения (если бот используется в личке/группе, а не как business)
+# Обычные сообщения
 @dp.message(F.text.startswith("/offer_"))
 async def publish_offer_command(message: Message):
     await _publish_offer(message)
 
-# Business-сообщения (когда бот подключён как business bot)
+# Business-сообщения
 @dp.business_message(F.text.startswith("/offer_"))
 async def publish_offer_command_business(message: Message):
     await _publish_offer(message)
@@ -1042,7 +1070,6 @@ async def main():
     import aiogram
     logging.info(f"=== aiogram version: {aiogram.__version__} ===")
     logging.info(f"=== has delete_business_messages: {hasattr(bot, 'delete_business_messages')} ===")
-    logging.info(f"=== bot class: {bot.__class__} ===")
 
     await init_db()
     asyncio.create_task(cleanup_expired_offers())
