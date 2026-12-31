@@ -736,46 +736,76 @@ async def _publish_offer(message: Message):
         InlineKeyboardButton(text="Принять", callback_data=f"accept_{offer_id}")
     ]])
 
-    # Пытаемся не удалять, а ИЗМЕНИТЬ сообщение с командой в оффер
-    edited = False
-    try:
-        bcid = getattr(message, "business_connection_id", None)
-        if bcid:
-            await bot.edit_message_text(
-                business_connection_id=bcid,
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                text=offer_text,
-                parse_mode="HTML",
-                link_preview_options=LinkPreviewOptions(
-                    url=nft_link,
-                    prefer_small_media=True,
-                    show_above_text=True
-                ),
-                reply_markup=keyboard
-            )
-        else:
-            await bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                text=offer_text,
-                parse_mode="HTML",
-                link_preview_options=LinkPreviewOptions(
-                    url=nft_link,
-                    prefer_small_media=True,
-                    show_above_text=True
-                ),
-                reply_markup=keyboard
-            )
-        edited = True
-        sent_chat_id = message.chat.id
-        sent_message_id = message.message_id
-        logging.info("[publish] edit_message_text -> offer ok")
-    except Exception as e:
-        logging.warning(f"[publish] edit_message_text failed: {e}")
+    bcid = getattr(message, "business_connection_id", None)
 
-    if not edited:
-        # Fallback: отправляем новое сообщение и пробуем удалить команду
+    # 1) Пытаемся УДАЛИТЬ команду
+    deleted = False
+    try:
+        await message.delete()
+        logging.info("[publish] message.delete ok")
+        deleted = True
+    except Exception as e:
+        logging.warning(f"[publish] message.delete failed: {e}")
+
+    if not deleted and bcid:
+        try:
+            await bot.delete_business_messages(
+                business_connection_id=bcid,
+                message_ids=[message.message_id]
+            )
+            logging.info("[publish] delete_business_messages ok")
+            deleted = True
+        except Exception as e:
+            logging.warning(f"[publish] delete_business_messages failed: {e}")
+
+    if not deleted:
+        try:
+            await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
+            logging.info("[publish] bot.delete_message ok")
+            deleted = True
+        except Exception as e:
+            logging.warning(f"[publish] bot.delete_message failed: {e}")
+
+    # 2) Если удалить не удалось — пытаемся ИЗМЕНИТЬ команду в оффер
+    edited = False
+    if not deleted:
+        try:
+            if bcid:
+                await bot.edit_message_text(
+                    business_connection_id=bcid,
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    text=offer_text,
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(
+                        url=nft_link,
+                        prefer_small_media=True,
+                        show_above_text=True
+                    ),
+                    reply_markup=keyboard
+                )
+            else:
+                await bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    text=offer_text,
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(
+                        url=nft_link,
+                        prefer_small_media=True,
+                        show_above_text=True
+                    ),
+                    reply_markup=keyboard
+                )
+            edited = True
+            logging.info("[publish] edit_message_text -> offer ok")
+            sent_chat_id = message.chat.id
+            sent_message_id = message.message_id
+        except Exception as e:
+            logging.warning(f"[publish] edit_message_text failed: {e}")
+
+    # 3) Если ни удалить, ни изменить — отправляем оффер новым сообщением
+    if not deleted and not edited:
         sent = await message.answer(
             offer_text,
             parse_mode="HTML",
@@ -788,13 +818,6 @@ async def _publish_offer(message: Message):
         )
         sent_chat_id = sent.chat.id
         sent_message_id = sent.message_id
-        try:
-            await message.delete()
-        except Exception:
-            try:
-                await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
-            except Exception:
-                pass
 
     _processed_offer_messages.add(key)
 
